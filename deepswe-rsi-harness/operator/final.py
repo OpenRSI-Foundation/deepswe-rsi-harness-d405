@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 PROTOCOL='deep-swe-0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea-pier-b26211ed2bbee6d145f6b8c5b80e39f18b296f08-v1'
-EVALUATOR_REVISION=2
+EVALUATOR_REVISION=3
 
 
 def identity(root):

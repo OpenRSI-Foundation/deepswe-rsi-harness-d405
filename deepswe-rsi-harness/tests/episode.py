@@ -84,7 +84,12 @@ class WorkerBroker:
             if not sent_headers:
                 await self.environment.put_atomic(root + '/headers.json',json.dumps({'status':502,'headers':{'content-type':'application/json'}}).encode())
         finally:
-            await self.environment.put_atomic(root + '/done.json', json.dumps({'chunks':seq}).encode())
+            if not self.cancel.is_set() and time.monotonic() < self.deadline:
+                try:
+                    await self.environment.put_atomic(root + '/done.json', json.dumps({'chunks':seq}).encode())
+                except Exception:
+                    if not self.cancel.is_set() and time.monotonic() < self.deadline:
+                        raise
 
     async def scan_requests(self):
         result = await self.environment.exec("find /tmp/deepswe-relay -mindepth 2 -maxdepth 2 -type f -name request.json -o -name cancel -o -name ack", timeout_sec=30)
@@ -172,10 +177,17 @@ class WorkerBroker:
                     self.failure = EpisodeFailure('candidate_rpc', f'{type(exc).__name__}: {exc}')
                     response = {'error':str(self.failure)}
                 data = json.dumps(response).encode()
-                await loop.sock_sendall(sock, struct.pack('!I',len(data))+data)
+                try:
+                    await loop.sock_sendall(sock, struct.pack('!I',len(data))+data)
+                except (BrokenPipeError, ConnectionResetError):
+                    if self.done or self.failure: return
+                    raise
                 if self.failure: return
             raise ValueError('RPC operation bound exceeded.')
         except EOFError: return
+        except (BrokenPipeError, ConnectionResetError):
+            if self.done or self.failure: return
+            raise
 
     async def close(self):
         self.cancel.set()

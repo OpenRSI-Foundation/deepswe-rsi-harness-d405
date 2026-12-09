@@ -65,7 +65,7 @@ revisions=[]
 for path in ('tests/evaluate.py','operator/final.py'):
     tree=ast.parse((root/path).read_text())
     revisions.append(next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='EVALUATOR_REVISION' for t in n.targets)))
-assert revisions==[2,2]
+assert revisions==[3,3]
 assert all(os.access(root/'environment/public'/p,os.X_OK) for p in ('reference.py','research.py','validate_candidate.py'))
 # Import reachability is inspected without executing the candidate, evaluator,
 # Pier, or isolation launcher. Baked package imports are verified at execution.

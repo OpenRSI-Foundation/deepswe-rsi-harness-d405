@@ -1,4 +1,5 @@
 """Credential-owning, bounded Responses/Messages transport and accounting."""
+import base64
 import hashlib
 import http.client
 import json
@@ -8,15 +9,50 @@ import socket
 import threading
 import time
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from automatic_retry import buffered_retry
 
 # Provider streams may wait for sandbox copies. Never occupy the sandbox
 # executor while waiting for a copy scheduled back onto that executor.
-PROVIDER_THREADS = ThreadPoolExecutor(max_workers=32, thread_name_prefix='inference')
+PROVIDER_THREADS = ThreadPoolExecutor(max_workers=128, thread_name_prefix='inference')
+DEFAULT_PROVIDER_TIMEOUT_SEC = 1200
+
+
+def provider_timeout_sec():
+    raw = os.environ.get('DEEPSWE_PROVIDER_TIMEOUT_SEC')
+    if raw is None or not raw.strip():
+        return DEFAULT_PROVIDER_TIMEOUT_SEC
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError('DEEPSWE_PROVIDER_TIMEOUT_SEC must be a positive integer.') from exc
+    if value <= 0:
+        raise ValueError('DEEPSWE_PROVIDER_TIMEOUT_SEC must be a positive integer.')
+    return value
+
+
+def open_https_connection(host, timeout):
+    proxy_url = os.environ.get('HTTPS_PROXY') or os.environ.get('https_proxy')
+    if proxy_url and not urllib.request.proxy_bypass(host):
+        parsed = urllib.parse.urlsplit(proxy_url if '://' in proxy_url else 'http://' + proxy_url)
+        if parsed.hostname:
+            proxy_port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+            tunnel_headers = None
+            if parsed.username is not None:
+                creds = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}".encode()
+                tunnel_headers = {'Proxy-Authorization': 'Basic ' + base64.b64encode(creds).decode()}
+            connection = http.client.HTTPSConnection(parsed.hostname, proxy_port, timeout=timeout)
+            connection.set_tunnel(host, 443, headers=tunnel_headers)
+            return connection
+    return http.client.HTTPSConnection(host, timeout=timeout)
 
 
 class ProviderFailure(RuntimeError):
     """A recorded, unscored inference failure; an identical request may retry."""
+    def __init__(self, message, record=None):
+        super().__init__(message)
+        self.record = record
 
 
 class Completion:
@@ -191,13 +227,15 @@ class ProviderProxy:
                                     and r['finished'] and not r['completed'] and r['recovered_by'] is None],
                           recovered_attempts=[])
             self.records.append(record)
-        start = time.monotonic(); status = None; count = 0; usage = None; failure = None; diagnostic = None
+        start = time.monotonic(); status = None; count = 0; usage = None; failure = None; diagnostic = None; deadline_canceled = False
         digest = hashlib.sha256(); plain = bytearray()
-        connection = http.client.HTTPSConnection(host, timeout=max(1, min(300, deadline - start)))
+        connection = open_https_connection(host, timeout=max(1, min(provider_timeout_sec(), deadline - start)))
         finished = threading.Event()
         def watch():
             while not finished.wait(0.2):
                 if cancel.is_set() or time.monotonic() >= deadline:
+                    nonlocal deadline_canceled
+                    deadline_canceled = True
                     if connection.sock is not None:
                         try: connection.sock.shutdown(socket.SHUT_RDWR)
                         except OSError: pass
@@ -222,7 +260,9 @@ class ProviderProxy:
             if not secret: raise RuntimeError(f'Missing runtime credential {keyname}.')
             if provider == 'openai': outgoing['Authorization'] = 'Bearer ' + secret
             else: outgoing['x-api-key'] = secret
-            if cancel.is_set() or time.monotonic() >= deadline: raise TimeoutError('Inference deadline expired.')
+            if cancel.is_set() or time.monotonic() >= deadline:
+                deadline_canceled = True
+                raise TimeoutError('Inference deadline expired.')
             connection.request(method, target, body=body or None, headers=outgoing)
             response = connection.getresponse(); status = response.status
             streaming = 'text/event-stream' in response.getheader('content-type', '').lower()
@@ -231,7 +271,9 @@ class ProviderProxy:
             safe_headers = {k: v for k, v in response.getheaders() if k.lower() in {'content-type', 'retry-after', 'x-request-id', 'request-id'} or k.lower().startswith('x-ratelimit-')}
             on_headers(status, safe_headers)
             while True:
-                if cancel.is_set() or time.monotonic() >= deadline: raise TimeoutError('Inference canceled or deadline expired.')
+                if cancel.is_set() or time.monotonic() >= deadline:
+                    deadline_canceled = True
+                    raise TimeoutError('Inference canceled or deadline expired.')
                 chunk = response.read1(65536)
                 if not chunk: break
                 count += len(chunk)
@@ -254,18 +296,20 @@ class ProviderProxy:
             if failure and completion.provider_code:
                 diagnostic += ' Provider error code: ' + completion.provider_code + '.'
             if cancel.is_set() or time.monotonic() >= deadline:
+                deadline_canceled = True
                 raise TimeoutError('Inference canceled or deadline expired before delivery completed.')
         except Exception as exc:
             failure = failure or type(exc).__name__
             diagnostic = f'{provider} {method} {path}: {type(exc).__name__}: {exc}'
-            raise ProviderFailure(diagnostic) from exc
+            raise ProviderFailure(diagnostic, record=record) from exc
         finally:
             finished.set();watcher.join(timeout=1)
             connection.close()
             with self.lock:
                 record.update(status=status, duration_sec=time.monotonic()-start, response_bytes=count,
                               response_sha256=digest.hexdigest(), usage=usage, error=failure,
-                              diagnostic=diagnostic, finished=True, completed=failure is None)
+                              diagnostic=diagnostic, finished=True, completed=failure is None,
+                              canceled_by_episode_deadline=deadline_canceled)
                 if record['completed']:
                     for earlier in self.records:
                         if earlier['attempt_id'] in record['retry_of'] and earlier['recovered_by'] is None:
@@ -275,9 +319,4 @@ class ProviderProxy:
         return record
 
     def buffered(self, method, path, body, headers, cancel, deadline):
-        result = {}; chunks = []
-        record = self.request(method, path, body, headers,
-                              lambda status, h: result.update(status=status, headers=h), chunks.append, cancel, deadline)
-        result['body'] = b''.join(chunks)
-        result['inference'] = {k:record[k] for k in ('attempt_id','completed','error','diagnostic','retry_of','recovered_attempts')}
-        return result
+        return buffered_retry(self, method, path, body, headers, cancel, deadline, ProviderFailure)

@@ -11,13 +11,29 @@ import tarfile
 import tempfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
+from automatic_retry import with_model_call_retries
 from candidate_gate import validate
 
 ROOT = Path('/tests')
 WORKSPACE = Path('/workspace')
 PROTOCOL = 'deep-swe-0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea-pier-b26211ed2bbee6d145f6b8c5b80e39f18b296f08-v1'
-EVALUATOR_REVISION = 2  # Completion-gated provider accounting and command diagnostics.
+EVALUATOR_REVISION = 3  # Clean done-EOF RPC handling, configurable concurrency/timeouts, and bounded transient outage retries.
+DEFAULT_CONCURRENCY = 8
+
+
+def configured_concurrency():
+    raw = os.environ.get('DEEPSWE_CONCURRENCY')
+    if raw is None or not raw.strip():
+        return DEFAULT_CONCURRENCY
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError('DEEPSWE_CONCURRENCY must be a positive integer.') from exc
+    if value <= 0:
+        raise ValueError('DEEPSWE_CONCURRENCY must be a positive integer.')
+    return value
 
 
 def artifact_id(root):
@@ -95,7 +111,9 @@ async def evaluate(manifest, identity, scratch, final):
             if row.get('artifact')!=identity or row.get('protocol')!=PROTOCOL or row.get('evaluator_revision')!=EVALUATOR_REVISION or row.get('task_id') not in selected or type(row.get('outcome')) is not int or row['outcome'] not in (0,1) or row['task_id'] in completed:
                 raise RuntimeError('Invalid or duplicate trusted final checkpoint.')
             completed[row['task_id']] = row
-    semaphore = asyncio.Semaphore(8)
+    concurrency = configured_concurrency()
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=max(64, concurrency * 6)))
+    semaphore = asyncio.Semaphore(concurrency)
     failures = []
     accounting = {}
     def emit(name, data):
@@ -106,15 +124,25 @@ async def evaluate(manifest, identity, scratch, final):
     async def one(name):
         async with semaphore:
             ep = scratch/name; ep.mkdir(mode=0o711); ep.chmod(0o711)
-            try:
+            def code_of(exc):
+                return exc.code if isinstance(exc,EpisodeFailure) else type(exc).__name__
+            async def attempt():
+                accounting.pop(name,None)
                 patch = await solve(tasks[name],images['images'][name]['digest'],manifest,WORKSPACE,ep,lambda d:emit(name,d))
-                outcome = await grade(tasks[name],images['images'][name]['digest'],tasks_dir/name,patch,ep)
-                row = dict(task_id=name,outcome=outcome,status='completed',error_class=None,artifact=identity,protocol=PROTOCOL,evaluator_revision=EVALUATOR_REVISION,accounting=accounting.get(name,[]))
+                return await grade(tasks[name],images['images'][name]['digest'],tasks_dir/name,patch,ep)
+            def prepare_retry(number,code,exc):
+                # A transient provider outage never scores a case: retry with a fresh
+                # environment and fresh solving deadline.
+                shutil.rmtree(ep,ignore_errors=True); ep.mkdir(mode=0o711); ep.chmod(0o711)
+                emit(name,{'outcome':None,'status':'retrying','error_class':code,'episode_attempts':number,'diagnostic':str(exc)[:400]})
+            try:
+                outcome,attempts = await with_model_call_retries(attempt,lambda: accounting.get(name),code_of,prepare_retry)
+                row = dict(task_id=name,outcome=outcome,status='completed',error_class=None,artifact=identity,protocol=PROTOCOL,evaluator_revision=EVALUATOR_REVISION,episode_attempts=attempts,accounting=accounting.get(name,[]))
                 completed[name] = row
                 if final: print(json.dumps({'final_episode':row}),flush=True)
-                else: emit(name,{'outcome':outcome,'status':'completed','error_class':None})
+                else: emit(name,{'outcome':outcome,'status':'completed','error_class':None,'episode_attempts':attempts})
             except Exception as exc:
-                code = exc.code if isinstance(exc,EpisodeFailure) else type(exc).__name__
+                code = code_of(exc)
                 failures.append((name,code))
                 if final:
                     print(json.dumps({'final_failure':{'task_id':name,'artifact':identity,'protocol':PROTOCOL,'evaluator_revision':EVALUATOR_REVISION,'error_class':code,'diagnostic':str(exc),'accounting':accounting.get(name,[])}}),flush=True)
@@ -122,7 +150,7 @@ async def evaluate(manifest, identity, scratch, final):
                 # control-plane failures remains actionable and credential-free.
                 emit(name,{'outcome':None,'status':'unscored','error_class':code,'diagnostic':str(exc)})
             finally:
-                shutil.rmtree(ep)
+                shutil.rmtree(ep,ignore_errors=True)
     await asyncio.gather(*(one(name) for name in selected if name not in completed))
     if failures or set(completed)!=set(selected):
         raise RuntimeError(f'Evaluation incomplete: {len(completed)}/{len(selected)} completed; {len(failures)} unscored. No reward.')
